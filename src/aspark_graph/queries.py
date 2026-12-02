@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 from . import confinement, git
+from .artifacts import _ARTIFACT_NAMES, _SPARK_DIRNAME
 from .graph import Graph, default_graph_path
 from .model import Confidence, EdgeType, NodeType, feature_id, file_id
 
@@ -167,14 +168,26 @@ BRIEF_MAX_ACS = 20
 BRIEF_MAX_VIA = 5
 
 
-def impact(graph: Graph, files: list[str], brief: bool = False, feature: str | None = None) -> dict:
+def impact(
+    graph: Graph,
+    files: list[str],
+    brief: bool = False,
+    feature: str | None = None,
+    repo_root: str | Path | None = None,
+) -> dict:
     """Blast radius of changing ``files``: affected stories and ACs, each tagged
     with the weakest-edge confidence on its strongest path (AC-3.5).
 
     ``brief`` returns the bounded form: stories grouped by feature with their ACs
     and the files that reach them, no entity lists. ``feature`` names the feature
-    being worked on, so the stories of *other* features come first and apart."""
+    being worked on, so the stories of *other* features come first and apart.
+
+    A ``.spark/<feature>/{spec,plan,review,qa}`` path resolves to the artifact it is
+    (needs ``repo_root`` to check which file name the build read) and answers with the
+    stories and ACs it defines or verifies, marked ``kind: "trail"``."""
     per_file = []
+    code_ids: set[str] = set()
+    trail_ids: set[str] = set()
     unknown = []
     agg_stories: dict[str, int] = {}
     agg_acs: dict[str, int] = {}
@@ -184,7 +197,19 @@ def impact(graph: Graph, files: list[str], brief: bool = False, feature: str | N
         rel = _normalise_path(raw)
         fid = file_id(rel)
         if not graph.has_node(fid):
-            unknown.append(raw)
+            target = _trail_target(graph, repo_root, rel)
+            if target is None:
+                unknown.append(raw)
+                continue
+            entry, hit_stories, hit_acs = _trail_entry(graph, rel, *target)
+            for nid in hit_stories:
+                agg_stories[nid] = max(agg_stories.get(nid, 0), _DECLARED_RANK)
+                via.setdefault(nid, []).append(rel)
+            for nid in hit_acs:
+                agg_acs[nid] = max(agg_acs.get(nid, 0), _DECLARED_RANK)
+                via.setdefault(nid, []).append(rel)
+            trail_ids.update(hit_stories, hit_acs)
+            per_file.append(entry)
             continue
         best = _reach(graph, fid)
         stories, acs = {}, {}
@@ -192,6 +217,8 @@ def impact(graph: Graph, files: list[str], brief: bool = False, feature: str | N
             if nid == fid:
                 continue
             ntype = graph.get_node(nid).get("type")
+            if ntype in (NodeType.STORY.value, NodeType.ACCEPTANCE_CRITERION.value):
+                code_ids.add(nid)
             if ntype == NodeType.STORY.value:
                 stories[nid] = rank
                 agg_stories[nid] = max(agg_stories.get(nid, 0), rank)
@@ -212,15 +239,104 @@ def impact(graph: Graph, files: list[str], brief: bool = False, feature: str | N
             entry["note"] = "no affected stories or acceptance criteria"
         per_file.append(entry)
 
+    trail_only = trail_ids - code_ids
     if brief:
-        return _brief_impact(graph, per_file, unknown, agg_stories, agg_acs, via, feature)
+        return _brief_impact(graph, per_file, unknown, agg_stories, agg_acs, via, feature, trail_only)
     return {
         "found": True,
         "files": sorted(per_file, key=lambda f: f["path"]),
         "unknown_files": sorted(unknown),
-        "affected_stories": _confidence_list(graph, agg_stories, "story"),
-        "affected_acs": _confidence_list(graph, agg_acs, "ac"),
+        "affected_stories": _mark_trail(_confidence_list(graph, agg_stories, "story"), trail_only),
+        "affected_acs": _mark_trail(_confidence_list(graph, agg_acs, "ac"), trail_only),
     }
+
+
+_DECLARED_RANK = Confidence.DECLARED.rank()
+_TRAIL_KIND = "trail"
+_TRAIL_FIXED = {"spec.md": "spec", "plan.md": "plan"}
+
+
+def _mark_trail(items: list[dict], trail_only: set[str]) -> list[dict]:
+    for item in items:
+        if item["id"] in trail_only:
+            item["kind"] = _TRAIL_KIND
+    return items
+
+
+def _trail_target(graph: Graph, repo_root: str | Path | None, rel: str) -> tuple[str, str, str] | None:
+    """``(feature, kind, name)`` if ``rel`` is the spec/plan/review/qa file the build
+    read for a feature in the graph, else None. Exactly ``.spark/<feature>/<name>``
+    with ``name`` from a literal allowlist; only a stat of literal names, no reads."""
+    if repo_root is None:
+        return None
+    parts = rel.split("/")
+    if len(parts) != 3 or parts[0] != _SPARK_DIRNAME or ".." in parts or not parts[1]:
+        return None
+    _, feature, name = parts
+    legacy = current = None
+    if name in _TRAIL_FIXED:
+        kind = _TRAIL_FIXED[name]
+        legacy = current = name
+    else:
+        for k, cur, leg in _ARTIFACT_NAMES:
+            if k in ("review", "qa") and name in (cur, leg):
+                kind, current, legacy = k, cur, leg
+                break
+        else:
+            return None
+    node = graph.get_node(feature_id(feature))
+    if node is None or legacy not in (node.get("coverage") or {}).get("recognized", []):
+        return None
+    feature_dir = Path(repo_root) / _SPARK_DIRNAME / feature
+    if (feature_dir / current).exists():
+        read = current
+    elif (feature_dir / legacy).exists():
+        read = legacy
+    else:
+        return None
+    return (feature, kind, name) if name == read else None
+
+
+def _trail_entry(graph: Graph, rel: str, feature: str, kind: str, name: str) -> tuple[dict, set[str], set[str]]:
+    """The per-file answer for a trail file and the story/AC ids it reaches."""
+    fid = feature_id(feature)
+    stories: set[str] = set()
+    acs: set[str] = set()
+    note = None
+    if kind == "spec":
+        stories.update(t for t, _ in graph.out_edges(fid, EdgeType.HAS_STORY))
+    elif kind == "plan":
+        for task, _ in graph.out_edges(fid, EdgeType.HAS_TASK):
+            stories.update(t for t, _ in graph.out_edges(task, EdgeType.MAPS_TO))
+    elif kind == "qa":
+        for node in graph.nodes(NodeType.QA_CHECK):
+            if node.get("feature") == feature:
+                acs.update(t for t, _ in graph.out_edges(node["id"], EdgeType.VERIFIES))
+    else:
+        note = "review findings carry no acceptance criterion reference; feature only"
+    for sid in list(stories):
+        acs.update(t for t, _ in graph.out_edges(sid, EdgeType.HAS_AC))
+    for aid in list(acs):  # a qa file names the story of each AC it reports on
+        sid = graph.get_node(aid).get("story")
+        if sid and graph.has_node(sid):
+            stories.add(sid)
+    rank = {s: _DECLARED_RANK for s in stories}
+    arank = {a: _DECLARED_RANK for a in acs}
+    entry = {
+        "path": rel,
+        "in_graph": True,
+        "kind": _TRAIL_KIND,
+        "feature": feature,
+        "artifact": kind,
+        "code_entities": [],
+        "affected_stories": _mark_trail(_confidence_list(graph, rank, "story"), set(stories)),
+        "affected_acs": _mark_trail(_confidence_list(graph, arank, "ac"), set(acs)),
+    }
+    if note:
+        entry["note"] = note
+    elif not stories and not acs:
+        entry["note"] = "no affected stories or acceptance criteria"
+    return entry, stories, acs
 
 
 def _feature_of(node_id: str) -> str:
@@ -236,6 +352,7 @@ def _brief_impact(
     agg_acs: dict[str, int],
     via: dict[str, list[str]],
     feature: str | None,
+    trail_only: set[str] = frozenset(),
 ) -> dict:
     """The bounded `impact` answer: one entry per story, grouped by feature."""
     name = feature.split(":", 1)[1] if feature and feature.startswith("feature:") else feature
@@ -244,11 +361,13 @@ def _brief_impact(
     entries: dict[tuple[str, str], dict] = {}
     for sid, rank in agg_stories.items():
         node = graph.get_node(sid)
-        entries[(_feature_of(sid), _short(node.get("story")))] = {"rank": rank, "acs": {}, "via": set(via.get(sid, ()))}
+        entries[(_feature_of(sid), _short(node.get("story")))] = {
+            "rank": rank, "acs": {}, "via": set(via.get(sid, ())), "trail": sid in trail_only}
     for aid, rank in agg_acs.items():
         node = graph.get_node(aid)
         key = (_feature_of(aid), _short(node.get("story")))
-        entry = entries.setdefault(key, {"rank": rank, "acs": {}, "via": set()})
+        entry = entries.setdefault(key, {"rank": rank, "acs": {}, "via": set(), "trail": True})
+        entry["trail"] = entry["trail"] and aid in trail_only
         entry["acs"][node.get("ac")] = rank
         entry["via"].update(via.get(aid, ()))
 
@@ -266,6 +385,8 @@ def _brief_impact(
         by_tier: dict[str, list[str]] = {}
         for ac in acs[:BRIEF_MAX_ACS]:
             by_tier.setdefault(_RANK_CONF[entry["acs"][ac]], []).append(ac)
+        if entry["trail"]:
+            item["kind"] = _TRAIL_KIND
         item["acs"] = {tier: by_tier[tier] for tier in sorted(by_tier)}
         item["via"] = paths[:BRIEF_MAX_VIA]
         if len(acs) > BRIEF_MAX_ACS:
@@ -287,6 +408,8 @@ def _brief_impact(
                 "code_entities": len(f["code_entities"]),
                 "stories": len(f["affected_stories"]),
                 "acs": len(f["affected_acs"]),
+                **({"kind": _TRAIL_KIND, "feature": f["feature"]} if f.get("kind") else {}),
+                **({"note": f["note"]} if f.get("kind") and f.get("note") else {}),
             }
             for f in sorted(per_file, key=lambda f: f["path"])
         ],
@@ -328,7 +451,7 @@ def impact_diff(
     files, err = git.diff_files(repo_root, diff_range)
     if err is not None:
         return {"found": False, "reason": "bad_range", "range": diff_range, "message": err}
-    result = impact(graph, files, brief=brief, feature=feature)
+    result = impact(graph, files, brief=brief, feature=feature, repo_root=repo_root)
     result["range"] = diff_range
     if not files:
         result["note"] = "no files in range"

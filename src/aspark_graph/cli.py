@@ -93,7 +93,7 @@ def _handle_impact(graph, args) -> dict:
         return queries.impact_diff(graph, args.repo, args.diff, brief=args.brief, feature=args.feature)
     if not args.files:
         return {"found": False, "reason": "bad_args", "message": "no files given (pass files or --diff)"}
-    return queries.impact(graph, args.files, brief=args.brief, feature=args.feature)
+    return queries.impact(graph, args.files, brief=args.brief, feature=args.feature, repo_root=args.repo)
 
 
 def _args_find_nodes(qp: argparse.ArgumentParser) -> None:
