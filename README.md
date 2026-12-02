@@ -227,6 +227,17 @@ bounded (30 stories, 20 ACs and 5 `via` paths per story); when a bound cuts,
 counts everything, and the own feature is cut before the others. Without `--brief`
 the answer is unchanged.
 
+**Trail files.** A path `.spark/<feature>/{spec,plan,review,qa}.md` (or the legacy
+`review-report.md`/`qa-report.md`) is no longer `unknown_files`: it resolves to the
+feature's stories and ACs it defines (spec: all; plan: its tasks' stories and their
+ACs; qa: the ACs it reports on; review: the feature only, with a `note`). These hits
+carry `kind: "trail"` at confidence `declared`; code-derived hits have no `kind` key,
+and a story reached by both a code path and a trail path is one unmarked entry. Works
+for `--diff` and `--brief` too. The file name is checked against the disk (the one the
+build read), so a legacy file shadowed by a current one, `release.md`, other Markdown
+and a README stay in `unknown_files`. Direct library calls without `repo_root` do not
+resolve trail paths. Inherited limit: only the first QA table per `qa.md` is read.
+
 ### MCP
 
 The same operations are exposed as MCP tools: `story_trace`, `impact`,

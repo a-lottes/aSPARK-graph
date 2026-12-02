@@ -90,7 +90,7 @@ def impact(
         if files:
             return {"found": False, "reason": "bad_args", "message": "pass either files or diff, not both"}
         return queries.impact_diff(graph, repo, diff, brief=brief, feature=feature)
-    return queries.impact(graph, files or [], brief=brief, feature=feature)
+    return queries.impact(graph, files or [], brief=brief, feature=feature, repo_root=repo)
 
 
 @mcp.tool()

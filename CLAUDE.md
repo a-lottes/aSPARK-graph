@@ -52,6 +52,8 @@ v0.7.2 post-release smoke check; see `.spark/shallow-clone-warning/release.md` �
 directives resolve to in-repo namespaces, best-effort; six languages supported) and
 `impact --brief` (v0.8.0, issue #46, no trail of its own) ship together; the bundle
 record is `.spark/release-0.8.0/release.md`.
+`trail-file-impact/` (issue #47, unreleased — `impact` resolves `.spark/<feature>/{spec,plan,review,qa}`
+paths to the feature's stories/ACs, tagged `kind: "trail"` at `declared`; no schema change).
 **Current shipped version: 0.8.0.** Read the relevant trail before changing
 behaviour.
 
@@ -177,6 +179,13 @@ each adapter. Never compute an answer in an adapter.
   Bounds are counts (`BRIEF_MAX_*`), so the cut is deterministic. An AC node names its
   story by full id, a Story node by short name — `_short()` joins them; without it
   every story appears twice.
+- **`impact` resolves trail files (`trail-file-impact`, issue #47) — `queries._trail_target`.**
+  A `.spark/<feature>/{spec,plan,review,qa}` path (exactly three segments, literal
+  names, current or legacy) answers with that feature's stories/ACs and is not in
+  `unknown_files`; items carry `kind: "trail"` at `declared`, code-derived items carry no
+  `kind` key, dual-reached ones are unmarked. The name must be the file the build read
+  (a stat on disk, via `repo_root`, which both adapters pass), so a shadowed legacy name
+  stays unknown. No schema change: `graph.json` is untouched.
 - **`aspark_graph.__version__` is stale (`0.1.0`) and pinned by `test_smoke.py`.**
   Nothing user-visible reads it (no `--version`; MCP `serverInfo` reports the
   `mcp` SDK's version, 1.19.0; the parse cache uses `importlib.metadata`). Read the version from
